@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+*.log
+*.bak*
+.DS_Store
+out/
+build/
+*.AppImage

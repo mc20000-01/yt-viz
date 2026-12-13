@@ -1,0 +1,294 @@
+#!/bin/bash
+
+set -u
+
+SESSION="ytmusic"
+BASE="$HOME/.local/state/yt-viz"
+LIB="$HOME/.local/lib/yt-viz"
+CONFIG="$HOME/.config/yt-viz"
+RUNTIME="${XDG_RUNTIME_DIR:-/tmp}/yt-viz-${UID}"
+SOCKET="$RUNTIME/mpv.sock"
+
+ROTUR_KEY="$HOME/.keys/rotur.key"
+DISCORD_CLIENT="$HOME/.keys/discord.client_id"
+DISCORD_ASSET="$HOME/.keys/dcrpc.asset"
+
+mkdir -p "$BASE" "$CONFIG" "$RUNTIME"
+chmod 700 "$BASE" "$RUNTIME"
+
+if [[ "${1:-}" == "--stop" ]]; then
+    if [[ -S "$SOCKET" ]]; then
+        YTVIZ_MPV_SOCKET="$SOCKET" "$LIB/mpvctl.py" quit >/dev/null 2>&1 || true
+    fi
+
+    if [[ -f "$BASE/backend.pid" ]]; then
+        pid="$(cat "$BASE/backend.pid" 2>/dev/null || true)"
+        if [[ -n "$pid" ]]; then
+            kill "$pid" 2>/dev/null || true
+        fi
+    fi
+
+    if tmux has-session -t "$SESSION" 2>/dev/null; then
+        tmux kill-session -t "$SESSION" 2>/dev/null || true
+    fi
+
+    sleep 0.2
+
+    YTVIZ_STATE_DIR="$BASE" python3 "$LIB/audio.py" cleanup >/dev/null 2>&1 || true
+
+    rm -f "$BASE/backend.pid" "$BASE/mpv.pid" "$BASE/current-url" "$BASE/resume.json" "$BASE/selected" "$SOCKET"
+
+    printf '\033[1;35m󰎆 YT•VIZ stopped.\033[0m\n'
+    exit 0
+fi
+
+RESTART=0
+if [[ "${1:-}" == "--restart-player" ]]; then
+    RESTART=1
+fi
+
+mpv_alive() {
+    [[ -S "$SOCKET" ]] || return 1
+    YTVIZ_MPV_SOCKET="$SOCKET" "$LIB/mpvctl.py" ping >/dev/null 2>&1
+}
+
+start_mpv() {
+    cat > "$CONFIG/mpv.conf" <<'MPVCONF'
+video=no
+audio=auto
+idle=yes
+
+ytdl-format=bestaudio/best
+ytdl-path=yt-dlp
+
+ao=pulse
+audio-device=pulse/ytviz_audio
+audio-client-name=YT-VIZ
+
+volume=75
+gapless-audio=yes
+cache=yes
+cache-pause=no
+msg-level=all=warn
+MPVCONF
+
+    rm -f "$SOCKET"
+
+    nohup mpv \
+        --config-dir="$CONFIG" \
+        --input-ipc-server="$SOCKET" \
+        --terminal=no \
+        --log-file="$BASE/mpv.log" \
+        </dev/null \
+        >/dev/null \
+        2>&1 &
+
+    echo "$!" > "$BASE/mpv.pid"
+
+    for _ in {1..200}; do
+        if mpv_alive; then
+            return 0
+        fi
+        sleep 0.05
+    done
+
+    return 1
+}
+
+save_resume() {
+    local url position
+
+    url="$(YTVIZ_MPV_SOCKET="$SOCKET" "$LIB/mpvctl.py" property path 2>/dev/null | sed -n 's/^"//; s/"$//; p')"
+    position="$(YTVIZ_MPV_SOCKET="$SOCKET" "$LIB/mpvctl.py" property time-pos 2>/dev/null | sed 's/^null$/0/; p')"
+
+    [[ -n "$url" ]] || return 0
+
+    python3 - "$BASE/resume.json" "$url" "$position" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+url = sys.argv[2]
+
+try:
+    position = float(sys.argv[3])
+except ValueError:
+    position = 0.0
+
+path.write_text(json.dumps({
+    "active": True,
+    "url": url,
+    "position": position,
+}, ensure_ascii=False))
+PY
+}
+
+if [[ "$RESTART" == "1" ]]; then
+    if mpv_alive; then
+        save_resume
+        YTVIZ_MPV_SOCKET="$SOCKET" "$LIB/mpvctl.py" quit >/dev/null 2>&1 || true
+        sleep 0.25
+    fi
+fi
+
+NEW_MPV=0
+
+if ! mpv_alive; then
+    NEW_MPV=1
+
+    YTVIZ_STATE_DIR="$BASE" python3 "$LIB/audio.py" ensure >/dev/null 2>&1 || true
+
+    if ! start_mpv; then
+        printf '\033[1;31m✗ Could not start MPV.\033[0m\n'
+        exit 1
+    fi
+else
+    if [[ -f "$BASE/mpv.pid" ]]; then
+        MPV_PID="$(cat "$BASE/mpv.pid" 2>/dev/null || true)"
+        if [[ -n "$MPV_PID" ]]; then
+            YTVIZ_STATE_DIR="$BASE" python3 "$LIB/audio.py" ensure "$MPV_PID" >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+if [[ "$NEW_MPV" == "1" ]] && [[ "$RESTART" == "0" ]] && [[ -f "$BASE/resume.json" ]]; then
+    readarray -t recovery < <(python3 - "$BASE/resume.json" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    raise SystemExit(0)
+
+url = data.get("url")
+if not url:
+    raise SystemExit(0)
+
+print(url)
+print(data.get("position", 0))
+PY
+)
+
+    if ((${#recovery[@]} >= 2)); then
+        YTVIZ_MPV_SOCKET="$SOCKET" "$LIB/mpvctl.py" recover "${recovery[0]}" "${recovery[1]}" >/dev/null 2>&1 || true
+    fi
+fi
+
+backend_alive() {
+    [[ -f "$BASE/backend.pid" ]] || return 1
+    local pid
+    pid="$(cat "$BASE/backend.pid" 2>/dev/null || true)"
+    [[ -n "$pid" ]] || return 1
+    kill -0 "$pid" 2>/dev/null
+}
+
+if ! backend_alive; then
+    (
+        export YTVIZ_STATE_DIR="$BASE"
+        export YTVIZ_MPV_SOCKET="$SOCKET"
+        export YTVIZ_ROTUR_KEY="$ROTUR_KEY"
+        export YTVIZ_DISCORD_CLIENT_FILE="$DISCORD_CLIENT"
+        export YTVIZ_DISCORD_ASSET_FILE="$DISCORD_ASSET"
+        exec python3 "$LIB/backend.py"
+    ) >"$BASE/backend.log" 2>&1 &
+
+    echo "$!" > "$BASE/backend.pid"
+fi
+
+if tmux has-session -t "$SESSION" 2>/dev/null; then
+    tmux kill-session -t "$SESSION" 2>/dev/null || true
+fi
+
+ROOT="$(tmux new-session -d -s "$SESSION" -n main -P -F '#{pane_id}' bash)"
+SPECTRUM="$(tmux split-window -h -p 42 -t "$ROOT" -P -F '#{pane_id}' bash)"
+NOWPLAYING="$(tmux split-window -v -p 42 -t "$ROOT" -P -F '#{pane_id}' bash)"
+SEARCH="$ROOT"
+
+tmux set-option -t "$SESSION" mouse on
+tmux set-option -t "$SESSION" history-limit 30000
+tmux set-option -t "$SESSION" remain-on-exit on
+tmux set-option -g allow-passthrough all
+
+tmux set-option -t "$SESSION" pane-border-status top
+tmux set-option -t "$SESSION" pane-border-lines single
+tmux set-option -t "$SESSION" pane-border-style 'fg=#2a2233,bg=#15101d'
+tmux set-option -t "$SESSION" pane-active-border-style 'fg=#6b3d85,bg=#15101d'
+tmux set-option -t "$SESSION" pane-border-format ' #[fg=#5f4d70]#{pane_title}#[default] '
+
+tmux select-pane -t "$SEARCH" -T '󰘦 SEARCH'
+tmux select-pane -t "$NOWPLAYING" -T '󰎆 NOW PLAYING'
+tmux select-pane -t "$SPECTRUM" -T '󰕾 SPECTRUM'
+
+tmux set-option -t "$SESSION" status on
+tmux set-option -t "$SESSION" status-position top
+tmux set-option -t "$SESSION" status-style 'bg=#15101d,fg=#c9b8d8'
+tmux set-option -t "$SESSION" status-left-length 60
+tmux set-option -t "$SESSION" status-right-length 100
+tmux set-option -t "$SESSION" status-left '#[fg=#6b3d85,bold]󰎆 YT•VIZ #[fg=#5f4d70]│ #[fg=#c9b8d8]Music Dashboard'
+tmux set-option -t "$SESSION" status-right '#[fg=#5f4d70]C Search  F6 Mute  F8 Prev  F9 Next  F10/F11 Vol #[fg=#6b3d85]• #[fg=#5f4d70]Persistent Player'
+tmux set-option -t "$SESSION" window-status-format ''
+tmux set-option -t "$SESSION" window-status-current-format ''
+
+# CAVA is isolated to the YT-VIZ virtual sink monitor.
+cat > "$CONFIG/cava.conf" <<'CAVACONF'
+[general]
+framerate = 60
+bars = 0
+autosens = 1
+sensitivity = 100
+
+[input]
+method = pulse
+source = ytviz_audio.monitor
+sample_rate = 48000
+sample_bits = 16
+channels = 2
+
+[output]
+method = ncurses
+channels = stereo
+mono_option = average
+
+[color]
+color = magenta
+background = black
+gradient = 0
+
+[smoothing]
+noise_reduction = 77
+monstercat = 1
+monstercatd = 0.8
+waves = 0
+
+[ncurses]
+bar_width = 2
+bar_spacing = 1
+channels = 2
+wave = 0
+reverse = 0
+levels = 1
+CAVACONF
+
+# Re-ensure routing after MPV is running so an existing/new MPV gets the right sink.
+if [[ -f "$BASE/mpv.pid" ]]; then
+    MPV_PID="$(cat "$BASE/mpv.pid" 2>/dev/null || true)"
+    if [[ -n "$MPV_PID" ]]; then
+        YTVIZ_STATE_DIR="$BASE" python3 "$LIB/audio.py" ensure "$MPV_PID" >/dev/null 2>&1 || true
+    fi
+fi
+
+tmux respawn-pane -k -t "$NOWPLAYING" "bash -lc 'export YTVIZ_STATE_DIR=\"$BASE\"; export YTVIZ_MPV_SOCKET=\"$SOCKET\"; exec python3 \"$LIB/panel.py\"'"
+tmux respawn-pane -k -t "$SPECTRUM" "cava -p '$CONFIG/cava.conf'"
+tmux respawn-pane -k -t "$SEARCH" "'$LIB/search.sh' '$BASE'"
+
+tmux bind-key -n F6 run-shell "YTVIZ_MPV_SOCKET='$SOCKET' '$LIB/mpvctl.py' mute >/dev/null 2>&1"
+tmux bind-key -n F8 run-shell "YTVIZ_MPV_SOCKET='$SOCKET' '$LIB/mpvctl.py' prev >/dev/null 2>&1"
+tmux bind-key -n F9 run-shell "YTVIZ_MPV_SOCKET='$SOCKET' '$LIB/mpvctl.py' next >/dev/null 2>&1"
+tmux bind-key -n F10 run-shell "YTVIZ_MPV_SOCKET='$SOCKET' '$LIB/mpvctl.py' volume-up >/dev/null 2>&1"
+tmux bind-key -n F11 run-shell "YTVIZ_MPV_SOCKET='$SOCKET' '$LIB/mpvctl.py' volume-down >/dev/null 2>&1"
+
+tmux select-pane -t "$SEARCH"
+tmux attach-session -t "$SESSION"
